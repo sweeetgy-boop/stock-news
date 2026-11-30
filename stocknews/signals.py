@@ -856,6 +856,7 @@ def dispute_base_day(rcept_dt: str, cal: list[str]) -> str | None:
 
 def chart_pick_lines(ctx: dict, jobs: list, div_tag) -> list[str]:
     """【최종 추천 · 차트 첨부】 — 종목마다 두 줄. jobs = 차트 앨범 대상(앨범 순서)."""
+    from . import drop30 as D30
     from . import pricectx as PX
     from .renderer import stock_label
     lim = float(C.HALF_DROP_LIMIT)
@@ -864,9 +865,11 @@ def chart_pick_lines(ctx: dict, jobs: list, div_tag) -> list[str]:
         t = str(j.ticker)
         rec = ctx.get(t)
         warn = "⚠" if rec and _exceeds(rec.get("drop", float("nan")), lim) else ""
+        # −30%선 (DROP30_LINE). OFF·종가 없음·계산 실패면 빈 문자열 — 그 표시만 빠진다.
+        d30 = D30.price_or_none(rec["close"], t) if rec and "close" in rec and D30.on() else None
         out.append(f"{warn}{stock_label(j.name, t)}{div_tag(t)} "
                    f"{PX.won((rec or {}).get('close'))} · 오늘 {PX.pct((rec or {}).get('r1'))} · "
-                   f"{PX.high_text(rec)}")
+                   f"{PX.high_text(rec)}" + (D30.msg_suffix(d30) if d30 is not None else ""))
         out.append(PX.ret_line(rec))
     return out
 

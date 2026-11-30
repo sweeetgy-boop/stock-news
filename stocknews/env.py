@@ -81,6 +81,7 @@ KNOWN_KEYS: tuple[str, ...] = (
     "CHART_PICKS_LINE",
     "DIVIDEND_LINE",
     "FINANCE_RANK_LINE",
+    "DROP30_LINE",
 )
 
 # 값을 절대 출력하면 안 되는 키. 부분 마스킹조차 하지 않는다.

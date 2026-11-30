@@ -3355,8 +3355,13 @@ def test_market_source(tmp: Path):
         cases = (("OPEN", "완주 · 알림 실패"),
                  (mod.CLOSED_WEEKEND, f"휴장({mod.CLOSED_WEEKEND}) · 알림 실패"))
         saved = (mod.REPO, mod.load_env, mod.market_status, mod._run_step,
-                 mod._net_probe, nt.send_telegram)
+                 mod._net_probe, nt.send_telegram, mod.now_kst)
         import os
+        # 시계를 고정한다(수 21:30 정시). 실제 시계를 쓰면 회차 날짜가 일요일이 되는
+        # 시간대(일 21:30 ~ 월 21:30)에 휴장 경우가 '추천 발송' 경로(일요일 예외)로 빠져
+        # 요일에 따라 실패한다 — 2026-11-30(월) 낮에 실제로 실패했다.
+        from datetime import timedelta as _td, timezone as _tz
+        clock = datetime(2026, 9, 16, 21, 30, 5, tzinfo=_tz(_td(hours=9)))
         # 잡 알림은 관리자 채팅(첫 수신자)으로만 간다(2026-11-16) — 수신자 설정 필요.
         old_cid = os.environ.get("TELEGRAM_CHAT_ID")
         os.environ["TELEGRAM_CHAT_ID"] = "1111,2467"
@@ -3380,6 +3385,7 @@ def test_market_source(tmp: Path):
                                   else {}))
                 mod._net_probe = lambda: None
                 nt.send_telegram = fake_send
+                mod.now_kst = lambda: clock
                 argv = ["--db", str(root / "q.db"),
                         "--lock-dir", str(root / "locks")]
                 with contextlib.redirect_stderr(io.StringIO()):
@@ -3399,7 +3405,7 @@ def test_market_source(tmp: Path):
                 assert f"exit 2" in logtxt, logtxt[-600:]
         finally:
             (mod.REPO, mod.load_env, mod.market_status, mod._run_step,
-             mod._net_probe, nt.send_telegram) = saved
+             mod._net_probe, nt.send_telegram, mod.now_kst) = saved
             if old_cid is None:
                 os.environ.pop("TELEGRAM_CHAT_ID", None)
             else:

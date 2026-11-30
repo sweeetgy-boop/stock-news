@@ -66,6 +66,8 @@ VP = "#9c9a92"
 CONE = "#138d90"     # [E] 20일 예상 범위 (RISK_INFO)
 STOP = "#b42318"     # [E] 가정 손절선 (원뿔 구간에만)
 HIGH52 = "#b07d2b"   # [H] 52주 고가선 (INDICATOR_LOG ON 일 때만)
+DROP30 = "#6f7d8c"   # [S] −30%선 (DROP30_LINE ON 일 때만) — 청회색 긴 점선
+DROP30_DASH = (0, (5, 3))
 
 TRACK_KR = {"VALUE": "매집", "TREND": "추세", "BOTH": "시퀀스"}
 OBV_NULL_KR = {"split": "분할 흔적", "price_gap": "가격 단절",
@@ -349,13 +351,17 @@ def draw_obv_panel(axo, res: ScreenResult, df: pd.DataFrame,
 def render_chart(res: ScreenResult, ohlcv: pd.DataFrame, path,
                  cfg: Config = DEFAULT, trade_date: str | None = None,
                  risk: dict | None = None,
-                 high52: float | None = None) -> Path:
+                 high52: float | None = None,
+                 drop30: float | None = None) -> Path:
     """최근 N봉 캔들 + MA + 청산밴드 + 피보 + P0 + 매물대(상위 3) + OBV 띠 PNG.
 
     risk : [E] `risk.chart_risk()` 결과. 있으면 마지막 봉 오른쪽에 20일
            예상 범위(±1σ·±2σ 원뿔)와 가정 손절선을 그린다. None 이면
            지금과 같은 그림이다(RISK_INFO OFF).
     high52 : [H] 52주 고가. 있으면 고가선 1줄(INDICATOR_LOG ON). None 이면 그대로.
+    drop30 : [S] −30% 가격(drop30.price). 있으면 가로 점선 + 오른쪽 라벨. **세로축은
+             이 값으로 늘리지 않는다** — 축 밖이면 선 없이 왼쪽 아래에 한 줄만 쓴다.
+             None 이면 지금과 같은 그림이다(DROP30_LINE OFF). 그리다 실패하면 그 표시만 뺀다.
     """
     from matplotlib import rc_context
     from matplotlib.backends.backend_agg import FigureCanvasAgg
@@ -404,6 +410,14 @@ def render_chart(res: ScreenResult, ohlcv: pd.DataFrame, path,
         ymax = max(ymax, float(cone[1][1][-1]))
     pad = (ymax - ymin) * 0.04
     ylim = (ymin - pad, ymax + pad)
+    # [S] −30%선. 축(ylim)을 정한 **뒤에** 본다 — 이 값은 축을 늘리지 않는다.
+    d30 = None
+    try:
+        if drop30 is not None and np.isfinite(float(drop30)) and float(drop30) > 0:
+            d30 = float(drop30)
+    except (TypeError, ValueError):
+        log.warning("−30%%선 값 이상 %s(%r) — 그 표시만 뺍니다", res.ticker, drop30)
+    d30_in = d30 is not None and ylim[0] <= d30 <= ylim[1]
 
     gutter = max(14, int(n * 0.17))   # 우측 라벨 자리 (빈 봉)
     font = korean_font(cfg)
@@ -489,7 +503,8 @@ def render_chart(res: ScreenResult, ohlcv: pd.DataFrame, path,
             "p0": ("-.", 1.6),
         }
         right = n + cone_n + 0.8
-        lab_ys = _spread([lv["price"] for lv in shown] + [cl[-1]],
+        lab_ys = _spread([lv["price"] for lv in shown]
+                         + ([d30] if d30_in else []) + [cl[-1]],
                          (ylim[1] - ylim[0]) * 0.036)
         for lv, ly in zip(shown, lab_ys):
             if lv["kind"] == "band":
@@ -528,6 +543,16 @@ def render_chart(res: ScreenResult, ohlcv: pd.DataFrame, path,
                     va="top", ha="left", fontsize=8, color=INK2, zorder=7,
                     bbox={"facecolor": SURFACE, "edgecolor": GRID,
                           "boxstyle": "round,pad=0.3", "alpha": 0.9})
+
+        # ── [S] −30%선 (표시 전용 · 실패하면 이 표시만 빠진다) ──
+        if d30 is not None:
+            try:
+                _draw_drop30(ax, d30, d30_in, line_end, right,
+                             lab_ys[len(shown)] if d30_in else None)
+            except Exception as exc:  # noqa: BLE001 - 선 하나 때문에 차트를 잃지 않는다
+                log.warning("−30%%선 그리기 실패 %s — 그 표시만 뺍니다 (%s: %s)",
+                            res.ticker, type(exc).__name__, exc)
+                d30 = None
 
         ax.set_xlim(-1, n + cone_n + gutter)
         ax.set_ylim(*ylim)
@@ -608,9 +633,44 @@ def render_chart(res: ScreenResult, ohlcv: pd.DataFrame, path,
         fig.legend(handles=handles, loc="upper left", bbox_to_anchor=(0.07, top_y(0.68)),
                    ncol=max(6, len(handles)), frameon=False, fontsize=8.5, handlelength=2.2,
                    columnspacing=1.4, labelcolor=INK2)
+        if d30 is not None:
+            # 범례 줄이 이미 차 있어(원뿔·52주 고가까지 8칸) 설명 한 줄은 따로 둔다 —
+            # 부제 줄 오른쪽 끝. 기존 범례의 자리·칸 수는 그대로다.
+            try:
+                from . import drop30 as D30
+                fig.legend(handles=[Line2D([], [], color=DROP30, lw=1.2, ls=DROP30_DASH,
+                                           label=D30.legend_note())],
+                           loc="upper right", bbox_to_anchor=(0.99, top_y(0.36)),
+                           frameon=False, fontsize=8.5, handlelength=2.6, labelcolor=INK2)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("−30%%선 범례 실패 %s — 범례 줄만 뺍니다 (%s)", res.ticker, exc)
 
         fig.savefig(path, facecolor=SURFACE)
     return path
+
+
+def _draw_drop30(ax, price: float, in_range: bool, line_end: float,
+                 right: float, label_y: float | None) -> None:
+    """[S] −30%선. 축 안이면 가로 점선 + 오른쪽 라벨, 밖이면 왼쪽 아래 한 줄(선 없음).
+
+    축은 호출 전에 정해져 있다 — 여기서 늘리지 않는다. 문구를 먼저 만들고 그린다
+    (문구에서 실패하면 그림에 아무것도 남지 않는다).
+    """
+    from . import drop30 as D30
+    if not in_range:
+        text = D30.below_label(price)
+        ax.text(0.005, 0.015, text, transform=ax.transAxes, va="bottom",
+                ha="left", fontsize=8, color=INK2, zorder=7,
+                bbox={"facecolor": SURFACE, "edgecolor": GRID,
+                      "boxstyle": "round,pad=0.3", "alpha": 0.9})
+        return
+    text = D30.chart_label(price)
+    ax.hlines(price, -0.5, line_end, colors=DROP30, linestyles=[DROP30_DASH],
+              linewidth=1.2, zorder=5)
+    ax.plot([line_end, right - 0.3], [price, label_y], color=DROP30,
+            linewidth=0.8, zorder=5)
+    ax.text(right, label_y, text, va="center", ha="left", fontsize=8,
+            color=INK2, zorder=6)
 
 
 # ══════════════════════════ 캡션 ══════════════════════════
@@ -810,12 +870,15 @@ def build_charts(store, jobs: list[ChartJob], trade_date: str,
             # [E] RISK_INFO OFF 면 None → 지금과 같은 그림·캡션
             from .risk import chart_risk
             risk = chart_risk(store, trade_date, job.ticker, res.price, cfg)
+            # [S] DROP30_LINE OFF·계산 실패면 None → 지금과 같은 그림
+            from .drop30 import price_or_none as _drop30
             path = render_chart(res, ohlcv,
                                 chart_path(trade_date, job.rank, job.ticker, cfg,
                                            root, prefix),
                                 cfg, trade_date=trade_date, risk=risk,
                                 high52=_high52_or_none(store, job.ticker,
-                                                       trade_date))
+                                                       trade_date),
+                                drop30=_drop30(res.price, job.ticker))
             cap = chart_caption(res, rank=job.rank,
                                 flags=ctx["flags"].get(job.ticker),
                                 exclusion=exclusion_of(job.ticker, ohlcv, ctx),

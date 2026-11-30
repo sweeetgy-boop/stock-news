@@ -998,6 +998,16 @@ DIVIDEND_SECTOR_SHARE = 0.30     # 한 업종 비중 상한(10종목이면 3종�
 DIVIDEND_MIN_HIGH_RATIO = 0.50   # 종가 ÷ 250거래일 최고가 하한
 DIVIDEND_STOP_PAYOUT = 100.0     # "그만 사는 신호" 배당성향(%)
 DIVIDEND_STOP_DAYS = 60          # 최근 이 달력 일수 안에 목록에 있던 종목까지 신호를 본다
+# ── 2026-11-30 추가: −30%선 (stocknews/drop30.py) ──
+#   DROP30_LINE  차트 앨범에 "기준일 종가 × (1 − DROP30_PCT)" 가격(호가 단위 내림)을 가로
+#                점선으로 긋고, 【최종 추천 · 차트 첨부】 종목 첫 줄 끝에 " · −30%선 n원" 을
+#                붙인다. 표시 전용 — 차트 선정·점수·recos 기록에 닿지 않는다.
+#                그 가격이 차트 세로축 밖이면 축을 늘리지 않고 왼쪽 아래에 한 줄만 쓴다.
+DROP30_LINE = False
+DROP30_PCT = 0.30                # 내리는 비율
+# 호가 단위 (KRX 2023-01-25 개편 · 유가증권·코스닥 공통). (구간 상한 미만, 단위) — 마지막은 상한 없음.
+KRX_TICK_TABLE = ((2_000, 1), (5_000, 5), (20_000, 10), (50_000, 50),
+                  (200_000, 100), (500_000, 500), (None, 1_000))
 DIVIDEND_MIN_COVERAGE = 0.50     # 유니버스 중 자료를 받은 비율이 이보다 낮으면 "자료 없음"
 DIVIDEND_WORKERS = 4             # 동시 요청 수
 DIVIDEND_TIMEOUT = 8.0           # 요청 1건 제한 시간(초)
@@ -1226,6 +1236,7 @@ ENV_OVERRIDE_FLAGS: dict[str, type] = {
     "CHART_PICKS_LINE": bool,
     "DIVIDEND_LINE": bool,
     "FINANCE_RANK_LINE": bool,
+    "DROP30_LINE": bool,
 }
 # str 플래그가 받을 수 있는 값. 첫 값이 OFF 다.
 ENV_FLAG_CHOICES: dict[str, tuple[str, ...]] = {
