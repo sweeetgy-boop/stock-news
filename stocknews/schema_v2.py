@@ -429,6 +429,8 @@ CREATE TABLE IF NOT EXISTS scan_health (
   created TEXT
 );
 """
+# era : 유동성 필터 수리 전후 구분("pre_fix" / "post_fix" · config.FILTER_FIX_DATE 기준).
+MIGRATIONS_T = (("scan_health", "era", "TEXT"),)
 
 
 def apply(con: sqlite3.Connection) -> None:

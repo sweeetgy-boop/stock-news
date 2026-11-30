@@ -26,7 +26,14 @@ from .amt_fill import coverage, prev_trading_day
 
 log = logging.getLogger(__name__)
 
-__all__ = ["check", "message", "previous_pool"]
+__all__ = ["check", "message", "previous_pool", "era_of", "ERA_PRE", "ERA_POST"]
+
+ERA_PRE, ERA_POST = "pre_fix", "post_fix"
+
+
+def era_of(d) -> str:
+    """기준일이 유동성 필터 수리(config.FILTER_FIX_DATE) 전인지 후인지."""
+    return ERA_POST if str(d)[:10] >= str(C.FILTER_FIX_DATE)[:10] else ERA_PRE
 
 
 def previous_pool(store, d: str) -> tuple[str, int] | None:
@@ -74,15 +81,17 @@ def check(store, trade_date: str, pool: int, recos: int) -> dict:
     from .trading_day import now_kst
     with closing(sqlite3.connect(store.path, timeout=30.0)) as con:
         con.execute(
-            "INSERT INTO scan_health(d,pool,recos,amt_d,amt_have,amt_total,alerts,created) "
-            "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(d) DO UPDATE SET pool=excluded.pool,"
+            "INSERT INTO scan_health(d,pool,recos,amt_d,amt_have,amt_total,alerts,created,era) "
+            "VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(d) DO UPDATE SET pool=excluded.pool,"
             "recos=excluded.recos,amt_d=excluded.amt_d,amt_have=excluded.amt_have,"
-            "amt_total=excluded.amt_total,alerts=excluded.alerts,created=excluded.created",
+            "amt_total=excluded.amt_total,alerts=excluded.alerts,created=excluded.created,"
+            "era=excluded.era",
             (d, pool, recos, amt_d, have, total, " / ".join(alerts) or None,
-             now_kst().replace(tzinfo=None).isoformat(timespec="seconds")))
+             now_kst().replace(tzinfo=None).isoformat(timespec="seconds"), era_of(d)))
         con.commit()
     return {"d": d, "pool": pool, "prev_pool": list(prev) if prev else None, "recos": recos,
-            "amt_d": amt_d, "amt_have": have, "amt_total": total, "alerts": alerts}
+            "amt_d": amt_d, "amt_have": have, "amt_total": total, "alerts": alerts,
+            "era": era_of(d)}
 
 
 def message(d: str, alerts: list[str]) -> str:

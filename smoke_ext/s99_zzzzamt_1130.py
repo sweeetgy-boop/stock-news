@@ -300,11 +300,14 @@ def run(check, near, tmp):
     check(S, "스캔 점검: 절반 미만 · 추천 0건 · 거래대금 절반 미만 → 관리자 한 줄(일부러 만든 상황)", health)
 
     def outage():
-        assert C.RECO_OUTAGE_DAYS == {"2026-11-26": "수집 장애", "2026-11-27": "수집 장애"}
+        assert C.RECO_OUTAGE_DAYS == {"2026-10-28": "수집 장애", "2026-11-26": "수집 장애",
+                                      "2026-11-27": "수집 장애"}
         assert R.outage_line("2026-11-23", "2026-11-27") == "• 11-26·27 추천 없음(수집 장애)"
         assert R.outage_line("2026-11-27", "2026-11-27") == "• 11-27 추천 없음(수집 장애)"
         assert R.outage_line("2026-11-30", "2026-12-04") is None
-        assert R.outage_line("2026-11-23", "2026-12-04") == "• 11-26·27 추천 없음(수집 장애)"
+        assert R.outage_line("2026-10-26", "2026-10-30") == "• 10-28 추천 없음(수집 장애)"
+        assert R.outage_line("0000-00-00", "2026-12-04") == "• 10-28·11-26·27 추천 없음(수집 장애)"
+        assert R.outage_line("0000-00-00", "2026-11-26") == "• 10-28·11-26 추천 없음(수집 장애)"
         saved = dict(C.RECO_OUTAGE_DAYS)
         try:
             C.RECO_OUTAGE_DAYS = {"2026-11-27": "수집 장애", "2026-12-01": "수집 장애",
@@ -317,7 +320,69 @@ def run(check, near, tmp):
             C.RECO_OUTAGE_DAYS = saved
         import inspect
         sc = inspect.getsource(R.sunday_scorecard)
-        assert "outage_line(" in sc and "timedelta" in sc                # 이번 주 + 지난주
-        assert "_pr2.outage_line(" in inspect.getsource(RS.mode_weekly)  # 주간 파일
+        assert "outage_line(" in sc and "timedelta" in sc                # ① 이번 주 + 지난주
+        wk = inspect.getsource(RS.mode_weekly)
+        assert '_pr2.outage_line("0000-00-00", td)' in wk                # 주간 파일: 전체 기간
         assert "recos" not in inspect.getsource(R.outage_line).replace("recos 는", "")   # recos 를 안 건드린다
-    check(S, "주간 성적표·주간 파일: '11-26·27 추천 없음(수집 장애)' · recos 소급 없음", outage)
+    check(S, "추천 없음 표시: 10-28 · 11-26·27 (수집 장애) · recos 소급 없음", outage)
+
+    def fix_split():
+        assert (C.FILTER_FIX_DATE, C.FILTER_FIX_LAST_PRE, C.FILTER_FIX_MIN_N) == (
+            "2026-11-30", "2026-11-25", 20)
+        # 기록: 기준일 11-30 부터 "post_fix"
+        assert SH.era_of("2026-11-27") == "pre_fix" and SH.era_of("2026-11-30") == "post_fix" \
+            and SH.era_of("2026-12-01") == "post_fix"
+        s5 = build("era.db")
+        with closing(sqlite3.connect(s5.path)) as con:
+            con.execute("INSERT INTO prices(ticker,d,o,h,l,c,v,amt) VALUES('900001','2026-11-27',1,1,1,1,1,1)")
+            con.execute("INSERT INTO prices(ticker,d,o,h,l,c,v,amt) VALUES('900001','2026-11-30',1,1,1,1,1,1)")
+            con.commit()
+        a = SH.check(s5, "2026-11-27", 1000, 10)
+        b = SH.check(s5, "2026-11-30", 1000, 10)
+        assert a["era"] == "pre_fix" and b["era"] == "post_fix"
+        assert q(s5, "SELECT d, era FROM scan_health ORDER BY d") == [
+            ("2026-11-27", "pre_fix"), ("2026-11-30", "post_fix")]
+        # 어제 만든 표(era 컬럼 없음)에도 컬럼이 붙는다 — 운영 DB 가 그 상태다
+        old = tmp / "era_old.db"
+        with closing(sqlite3.connect(old)) as con:
+            con.execute("CREATE TABLE scan_health (d TEXT PRIMARY KEY, pool INTEGER, recos INTEGER, "
+                        "amt_d TEXT, amt_have INTEGER, amt_total INTEGER, alerts TEXT, created TEXT)")
+            con.execute("INSERT INTO scan_health(d,pool,recos) VALUES('2026-11-27',52,0)")
+            con.commit()
+        so = Store(old)
+        cols = [r[1] for r in q(so, "PRAGMA table_info(scan_health)")]
+        assert "era" in cols and q(so, "SELECT d,pool,era FROM scan_health") == [("2026-11-27", 52, None)]
+
+        def frame(pre, post):
+            rows = [{"signal_d": "2026-11-20", "net": 2.0 if i % 3 else -1.0, "ex_idx": 1.0}
+                    for i in range(pre)]
+            rows += [{"signal_d": "2026-11-30" if i % 2 else "2026-12-01", "net": 3.0 if i % 4 else -2.0,
+                      "ex_idx": 0.5} for i in range(post)]
+            return pd.DataFrame(rows, columns=["signal_d", "net", "ex_idx"])
+        note = "• 11-30 유동성 필터 수리 — 이전 추천과 후보군이 다름"
+        out = "• 10-28·11-26·27 추천 없음(수집 장애)"
+        # 기준 거래일이 수리 전 마지막 추천일보다 앞 → 나눌 것이 없다(예전 성적표 그대로)
+        assert R.fix_split_lines(frame(30, 0), "2026-11-24") == []
+        l0 = R.fix_split_lines(frame(30, 0), "2026-11-27")
+        assert l0 == [note, "• 수리 전(~11-25) 만기 30건 · 지수 대비 평균 +1.00%p · 승률 67%",
+                      "• 수리 후(11-30~) 표본 부족(n=0)", out], l0
+        l1 = R.fix_split_lines(frame(30, 19), "2026-12-30")              # 19건 → 표본 부족
+        assert l1[2] == "• 수리 후(11-30~) 표본 부족(n=19)" and l1[1] == l0[1]
+        l2 = R.fix_split_lines(frame(30, 20), "2026-12-30")              # 20건부터 숫자
+        assert l2[2] == "• 수리 후(11-30~) 만기 20건 · 지수 대비 평균 +0.50%p · 승률 75%", l2[2]
+        assert l2[0] == note and l2[3] == out and len(l2) == 4
+        l3 = R.fix_split_lines(None, "2026-11-27")
+        assert l3 == [note, "• 수리 전(~11-25) 없음", "• 수리 후(11-30~) 표본 부족(n=0)", out]
+        assert "매수" not in "\n".join(l2) and "매도" not in "\n".join(l2)
+        # 신호일이 수리일인 건은 수리 후로 센다(경계)
+        edge = pd.DataFrame({"signal_d": ["2026-11-25", "2026-11-30"], "net": [1.0, 1.0],
+                             "ex_idx": [1.0, 1.0]})
+        le = R.fix_split_lines(edge, "2026-12-30")
+        assert le[1].startswith("• 수리 전(~11-25) 만기 1건") and le[2] == "• 수리 후(11-30~) 표본 부족(n=1)"
+        import inspect
+        sc = inspect.getsource(R.sunday_scorecard)
+        assert "*cum, *fix_split_lines(m_all, trade_d)," in sc           # ④ 누적 성적 바로 아래
+        wk = inspect.getsource(RS.mode_weekly)
+        assert "paper_render.fix_split_block(pd_, pd_.upto)" in wk       # 주간 파일
+        assert "fix_split" not in inspect.getsource(R._cum_lines)        # 기존 누적 두 줄은 그대로
+    check(S, "수리 전후 구분: scan_health.era 기록 · 성적 나눔 · 20건 미만 표본 부족 · 한 줄 안내", fix_split)

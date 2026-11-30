@@ -1161,6 +1161,10 @@ def mode_weekly(store: Store, args) -> int:
             pd_ = paper.PaperData(
                 store, paper.brief_date(store, getattr(args, "asof", None)))
             text += "\n\n" + paper_render.weekly_shadow_block(pd_, pd_.upto)
+            fx = paper_render.fix_split_block(pd_, pd_.upto)   # [T] 필터 수리 전후 성적
+            if fx:
+                text += "\n\n" + fx
+                SUMMARY["fix_split"] = True
         except Exception as exc:  # noqa: BLE001 - 부가 표
             log.warning("그림자 청산 표 실패 — 생략: %s", exc)
     # [S] 신호 유형별 성적 (PULLBACK_LIST / DISPUTE_LIST ON 일 때만 · 파일 전용)
@@ -1173,17 +1177,12 @@ def mode_weekly(store: Store, args) -> int:
                 ["━━ 신호 유형별 성적 (기록 전용 · 종이 추적) ━━", *sig_lines])
     except Exception as exc:  # noqa: BLE001 - 부가 표
         log.warning("신호 유형별 성적 실패 — 생략: %s", exc)
-    # [T] 추천이 기록되지 않은 거래일 — 이번 주와 지난주, 전월 회고가 붙는 날은 전월까지.
+    # [T] 추천이 기록되지 않은 거래일 — 기준 거래일까지의 전체 기간(파일은 참고용이라 다 적는다).
     try:
-        from datetime import date as _date, timedelta as _td
         from stocknews import paper_render as _pr2
         td = str(rep.get("trade_date") or "")[:10]
         if len(td) == 10:
-            t = _date.fromisoformat(td)
-            start = t - _td(days=t.weekday() + 7)
-            if mon and mon.get("month"):
-                start = min(start, _date.fromisoformat(str(mon["month"])[:7] + "-01"))
-            ol = _pr2.outage_line(start.isoformat(), td)
+            ol = _pr2.outage_line("0000-00-00", td)
             if ol:
                 text += "\n\n" + "\n".join(["━━ 추천 기록이 없는 거래일 ━━", ol])
                 SUMMARY["outage_line"] = ol

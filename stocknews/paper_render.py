@@ -623,6 +623,55 @@ def _cum_lines(pd_, m_all: pd.DataFrame, H: int) -> tuple[list[str], dict]:
     return [l1, l2], info
 
 
+def fix_split_lines(m_all, trade_d: str) -> list[str]:
+    """[T] 유동성 필터 수리 전후 성적 — 만기 확정분(이벤트 기준)을 신호일로 나눈다.
+
+      • 11-30 유동성 필터 수리 — 이전 추천과 후보군이 다름
+      • 수리 전(~11-25) 만기 n건 · 지수 대비 평균 +x%p · 승률 y%
+      • 수리 후(11-30~) 표본 부족(n=k)            (FILTER_FIX_MIN_N 건 미만이면)
+      • 10-28·11-26·27 추천 없음(수집 장애)        (기준 거래일까지의 전체 기간)
+    기준 거래일이 수리 전 마지막 추천일(FILTER_FIX_LAST_PRE)보다 앞이면 빈 목록 —
+    그때는 나눌 것이 없다. 나누는 기준은 신호일(recos 의 기준일)이다. recos·추적 기록은
+    읽기만 한다.
+    """
+    fix = str(getattr(C, "FILTER_FIX_DATE", "") or "")[:10]
+    last_pre = str(getattr(C, "FILTER_FIX_LAST_PRE", "") or "")[:10]
+    d = str(trade_d)[:10]
+    if not fix or d < (last_pre or fix):
+        return []
+    min_n = int(getattr(C, "FILTER_FIX_MIN_N", 20))
+    out = [f"• {fix[5:]} {_e(C.FILTER_FIX_NOTE)}"]
+    have = m_all is not None and len(m_all) > 0
+    sd = m_all["signal_d"].astype(str).str[:10] if have else None
+    for label, part in ((f"수리 전(~{last_pre[5:]})", m_all[sd < fix] if have else None),
+                        (f"수리 후({fix[5:]}~)", m_all[sd >= fix] if have else None)):
+        n = 0 if part is None else int(len(part))
+        if n < min_n and label.startswith("수리 후"):
+            out.append(f"• {label} 표본 부족(n={n})")
+            continue
+        if n == 0:
+            out.append(f"• {label} 없음")
+            continue
+        c = E.stat_cell(part["net"], min_n=1)
+        x = E.stat_cell(part["ex_idx"], min_n=1)
+        out.append(f"• {label} 만기 {n}건 · 지수 대비 평균 {_pct(x['mean'], '%p')} · "
+                   f"승률 {_win(c)}")
+    ol = outage_line("0000-00-00", d)
+    if ol:
+        out.append(ol)
+    return out
+
+
+def fix_split_block(pd_, d: str | None = None) -> str:
+    """주간 파일용 구역(제목 + fix_split_lines). 나눌 것이 없으면 빈 문자열."""
+    d = str(d or pd_.upto)[:10]
+    lines = fix_split_lines(P.matured_on(pd_, d), d)
+    if not lines:
+        return ""
+    H = int(C.PAPER_DISPLAY_DAYS)
+    return "\n".join([f"━━ 필터 수리 전후 성적 (만기 {H}거래일 확정 · 이벤트 기준) ━━", *lines])
+
+
 def _signal_type_lines(store, upto: str, scope: str = "send") -> list[str]:
     """[S] 눌림목·경영권 분쟁 유형별 줄. 플래그가 꺼져 있으면 빈 목록(지금과 같다).
     scope="file" 이면 분쟁 첫 보도 줄도 싣는다(주간 파일 전용)."""
@@ -691,7 +740,9 @@ def sunday_scorecard(store, asof, trade_d: str, pdata=None, index=None,
     else:
         s3_body = ["없음"]
     cum, cinfo = _cum_lines(pd_, m_all, H)
-    s4 = [f"━━ ④ 누적 성적 (만기 {H}거래일) ━━", *cum, *_signal_type_lines(store, trade_d)]
+    # [T] 필터 수리 전후로 나눈 줄(수리 전 마지막 추천일 이후의 성적표부터 · 그 전엔 빈 목록)
+    s4 = [f"━━ ④ 누적 성적 (만기 {H}거래일) ━━", *cum, *fix_split_lines(m_all, trade_d),
+          *_signal_type_lines(store, trade_d)]
     s5 = [DISCLAIMER]
 
     def _join(blocks):
