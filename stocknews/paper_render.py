@@ -502,6 +502,30 @@ def _md(x) -> str:
     return s[5:] if len(s) >= 10 else (s or "-")
 
 
+def outage_line(d_from: str, d_to: str) -> str | None:
+    """그 기간에 추천이 기록되지 않은 거래일(config.RECO_OUTAGE_DAYS)이 있으면 한 줄.
+
+      • 11-26·27 추천 없음(수집 장애)
+    사유가 여럿이면 " / " 로 잇는다. 없으면 None. **recos 는 읽지도 쓰지도 않는다** —
+    그날 밤 기록된 추천이 없다는 사실만 적는다.
+    """
+    a, b = str(d_from)[:10], str(d_to)[:10]
+    by: dict[str, list[str]] = {}
+    for d, why in sorted((getattr(C, "RECO_OUTAGE_DAYS", None) or {}).items()):
+        if a <= str(d)[:10] <= b:
+            by.setdefault(str(why), []).append(str(d)[:10])
+    if not by:
+        return None
+    parts = []
+    for why, days in by.items():
+        txt, prev_m = [], None
+        for d in days:
+            txt.append(d[8:] if d[5:7] == prev_m else d[5:])
+            prev_m = d[5:7]
+        parts.append(f"{'·'.join(txt)} 추천 없음({_e(why)})")
+    return "• " + " / ".join(parts)
+
+
 def _week_new(pd_, mon: str, fri: str, marks: pd.DataFrame) -> list[dict]:
     """이번 주(신호일 mon~fri) 새 추천 — 편입 행 + 아직 편입 전인 발송 기록.
 
@@ -640,6 +664,12 @@ def sunday_scorecard(store, asof, trade_d: str, pdata=None, index=None,
     s1 = [f"━━ ① 이번 주 새 추천 ({len(new)}) ━━"]
     s1 += [f"• {stock_label(r['name'], r['ticker'])} · {_e(_slot_label(r['slot']))}"
            f" · {_e(r['entry'])} · {r['ret']}" for r in new] or ["없음"]
+    # [T] 추천이 기록되지 않은 거래일(이번 주와 지난주) — 그 주 성적표가 이미 나간 뒤에
+    # 장애를 알게 되는 경우가 있어 다음 주 성적표에도 한 번 더 적는다.
+    from datetime import date as _date, timedelta as _td
+    ol = outage_line((_date.fromisoformat(mon) - _td(days=7)).isoformat(), fri)
+    if ol:
+        s1.append(ol)
     s2 = [f"━━ ② 이번 주 만기 ({len(m_wk)}) · {H}거래일 확정 ━━"]
     if len(m_wk):
         for r in m_wk.sort_values("net", ascending=False).to_dict("records"):

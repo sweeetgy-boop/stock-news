@@ -578,22 +578,36 @@ def backfill_one(store, ticker: str, days: int = 420,
     return 0
 
 
+def trading_value(df: pd.DataFrame) -> pd.Series:
+    """일별 거래대금(원). 저장된 값이 있는 날은 그 값, 빈 날은 종가 x 거래량.
+
+    **날짜 단위로 채운다.** 종목별 수집 경로는 거래대금을 주지 않아 `prices.amt` 는
+    대부분의 날이 비어 있다(전종목 스냅샷으로 받은 날과 KRX 확정값으로 채운 날만 있다).
+    '값이 하나라도 있으면 저장된 값만 쓴다'로 가르면 20일 평균이 그 며칠의 평균이 되고,
+    최근 20봉에 저장된 값이 하나도 없으면 전 종목이 탈락한다 — 2026-10-28 과
+    11-26~27 에 스캔 대상이 53종목으로 줄어 추천이 0건이었다.
+    """
+    approx = df["종가"] * df["거래량"]
+    return df["거래대금"].fillna(approx) if "거래대금" in df.columns else approx
+
+
 def liquidity_filter(store, tickers: dict, min_amt_20d: float = 5e8,
-                     min_bars: int = 120) -> dict:
+                     min_bars: int = 120, until=None) -> dict:
     """유동성/데이터 하한 필터.
 
     20일 평균 거래대금 5억 미만은 슬리피지가 커서 실전 진입이 불가능하다.
-    거래대금 컬럼이 없으면 종가×거래량으로 근사한다.
+    거래대금이 빈 날은 종가×거래량으로 근사한다(`trading_value` — 날짜 단위).
+    until : 그 날짜(포함)까지의 봉만 본다. None 이면 최신까지(운영 경로).
     """
     keep: dict = {}
+    cut = None if until is None else pd.Timestamp(str(until))
     for code, name in tickers.items():
-        df = store.load_ohlcv(code, days=max(min_bars, 40))
+        df = store.load_ohlcv(code, days=max(min_bars, 40) if cut is None else 4000)
+        if df is not None and cut is not None:
+            df = df[df.index <= cut].tail(max(min_bars, 40))
         if df is None or len(df) < min_bars:
             continue
-        if "거래대금" in df.columns and df["거래대금"].notna().any():
-            amt = df["거래대금"].tail(20).mean()
-        else:
-            amt = (df["종가"] * df["거래량"]).tail(20).mean()
+        amt = trading_value(df).tail(20).mean()
         if pd.notna(amt) and amt >= min_amt_20d:
             keep[code] = name
     return keep
@@ -603,8 +617,8 @@ def avg_trading_value(store, ticker: str, until=None,
                       days: int = 20) -> float | None:
     """기준일(until, 포함)까지 days 거래일 평균 거래대금(원). 모르면 None.
 
-    거래대금이 비어 있는 날은 종가 x 거래량으로 채운다(liquidity_filter 와
-    같은 근사). 표시용이다 — 스캔 대상 선정은 liquidity_filter 가 한다.
+    거래대금이 비어 있는 날은 종가 x 거래량으로 채운다(`trading_value` —
+    liquidity_filter 와 같은 함수). 표시용이다 — 스캔 대상 선정은 liquidity_filter 가 한다.
     """
     df = store.load_ohlcv(ticker, days=int(days) + 10)
     if df is None or df.empty:
@@ -614,9 +628,7 @@ def avg_trading_value(store, ticker: str, until=None,
     tail = df.tail(int(days))
     if tail.empty:
         return None
-    approx = tail["종가"] * tail["거래량"]
-    amt = tail["거래대금"].fillna(approx) if "거래대금" in tail.columns else approx
-    v = float(amt.mean())
+    v = float(trading_value(tail).mean())
     return v if pd.notna(v) else None
 
 

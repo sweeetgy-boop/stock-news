@@ -409,6 +409,28 @@ BEGIN SELECT RAISE(ABORT, 'sig_results is append-only'); END;
 # (S 구역 끝)
 
 
+# ── [T] 거래대금 채움 기록 · 스캔 점검 (2026-11-30) ──
+# amt_fill_log : 날짜별로 prices.amt 의 빈 칸을 어느 자료로 몇 행 채웠는지(amt_fill.fill_day).
+# scan_health  : 매일 스캔의 크기 — 유동성 필터 통과 수·추천 수·전 거래일 거래대금 채움.
+#                다음 날 '전날의 절반 미만' 판정의 기준이다(scan_health.check).
+DDL_T = """
+CREATE TABLE IF NOT EXISTS amt_fill_log (
+  d TEXT NOT NULL, source TEXT NOT NULL,
+  rows INTEGER NOT NULL DEFAULT 0, total INTEGER, at TEXT,
+  PRIMARY KEY (d, source)
+);
+CREATE TABLE IF NOT EXISTS scan_health (
+  d TEXT PRIMARY KEY,
+  pool INTEGER,                   -- 유동성 필터 통과 종목 수
+  recos INTEGER,                  -- 그날 기록된 추천 수
+  amt_d TEXT,                     -- 거래대금 채움을 본 날(전 거래일)
+  amt_have INTEGER, amt_total INTEGER,
+  alerts TEXT,                    -- 그날 나간 알림 문구(없으면 NULL)
+  created TEXT
+);
+"""
+
+
 def apply(con: sqlite3.Connection) -> None:
     """v2 DDL·컬럼 추가를 멱등하게 적용한다."""
     g = globals()

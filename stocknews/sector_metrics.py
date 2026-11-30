@@ -173,22 +173,29 @@ def new_high_flags(close: pd.DataFrame, lookback: int = 252,
 def turnover_matrix(store, days: int) -> tuple[pd.DataFrame, str]:
     """거래대금 행렬. (행렬, 출처) 반환.
 
-    `prices.amt` 가 비어 있으면 종가 x 거래량으로 근사한다.
-    `universe.liquidity_filter` 가 이미 같은 폴백을 쓴다 — 이 저장소의
-    `amt` 는 전 행 NULL 이다(2026-09-01 실측 1,022,436행 전부).
-    폴백이 없으면 거래대금 집중도가 영구히 NULL 로 남는다.
+    `prices.amt` 가 빈 칸(종목 x 날짜)은 종가 x 거래량으로 채운다 — **칸 단위**
+    (`universe.trading_value` 와 같은 규칙). 종목별 수집 경로는 거래대금을 주지 않아
+    대부분의 날이 비어 있다. '값이 하나라도 있으면 amt 행렬만 쓴다'로 가르면
+    40일 창에 값이 든 날이 하루뿐일 때 비중·20일 평균 대비가 그 하루로만 계산된다.
+
+    출처: "amt"(전부 저장값) · "close*volume"(전부 근사) · "amt+close*volume"(섞임) · "none"
     """
     amt = store.field_matrix("amt", days=days)
-    if amt is not None and not amt.empty and bool(amt.notna().any().any()):
-        return amt, "amt"
+    has_amt = amt is not None and not amt.empty and bool(amt.notna().any().any())
     c = store.price_matrix(days=days)
     v = store.field_matrix("v", days=days)
     if c is None or c.empty or v is None or v.empty:
-        return pd.DataFrame(), "none"
+        return (amt, "amt") if has_amt else (pd.DataFrame(), "none")
     cols = [x for x in c.columns if x in v.columns]
     if not cols:
-        return pd.DataFrame(), "none"
-    return (c[cols] * v[cols]), "close*volume"
+        return (amt, "amt") if has_amt else (pd.DataFrame(), "none")
+    approx = c[cols] * v[cols]
+    if not has_amt:
+        return approx, "close*volume"
+    out = amt.combine_first(approx)
+    filled = bool((amt.reindex(index=out.index, columns=out.columns).isna()
+                   & out.notna()).any().any())
+    return out, ("amt+close*volume" if filled else "amt")
 
 
 def sector_turnover_share(amt: pd.DataFrame, sectors: dict,

@@ -209,7 +209,7 @@ _WRITE_MODES = {"master", "backfill", "update", "flags", "credit",
                 "daily", "exits", "news", "brief-morning", "brief-evening",
                 "flash", "dispute-watch", "pos-open", "fill", "pos-close", "holidays",
                 "reconcile", "reco-events-backfill", "regime-backfill",
-                "paper", "risk-backfill",
+                "paper", "risk-backfill", "amt-backfill",
                 "indicators-backfill", "hurst-backfill"}
 # backtest 는 읽기 전용이지만 오래 걸린다. 락을 잡으면 그동안 daily 가
 # 막히므로 제외한다. credit-probe 도 조회만 한다.
@@ -586,7 +586,9 @@ def mode_reconcile(store: Store, args) -> int:
         log.error("보정 중단: %s", exc.reason)
         SUMMARY.update({"reason": exc.code, "refused": exc.reason,
                         **exc.detail})
+        _fill_amt(store, iso, krx)        # 거래대금은 수정주가와 무관 — 중단돼도 채운다
         return EXIT_PRECOND
+    _fill_amt(store, iso, krx)
     SUMMARY.update({k: v for k, v in res.items()
                     if k not in ("warnings", "missing_in_krx",
                                  "halted_in_krx", "skipped_split")})
@@ -599,6 +601,84 @@ def mode_reconcile(store: Store, args) -> int:
                                           res["skipped_split"][:20]]})
     _emit_admin(render_reconcile(res), args.dry_run)
     return EXIT_OK
+
+
+def _fill_amt(store: Store, iso: str, krx) -> None:
+    """[T] 그날의 빈 거래대금을 KRX 확정값으로 채운다(빈 칸만 · amt_fill.fill_day).
+    실패해도 reconcile 의 종료 코드는 바뀌지 않는다 — 결과는 --json 의 amt_fill."""
+    try:
+        from stocknews import amt_fill
+        SUMMARY["amt_fill"] = amt_fill.fill_day(store, iso, krx)
+    except Exception as exc:  # noqa: BLE001 - 시세 보정은 이미 끝났다
+        log.warning("거래대금 채움 실패 %s (%s: %s)", iso, type(exc).__name__, exc)
+        SUMMARY["amt_fill"] = {"error": f"{type(exc).__name__}: {exc}"[:200]}
+
+
+def mode_amt_backfill(store: Store, args) -> int:
+    """[T] 거래대금 소급 채움 — 1회성 수동 · nightly 밖. 지시가 있을 때만.
+
+    --amt-start(필수) ~ --amt-end(기본: 최신 시세일) 사이 시세가 있는 날마다 KRX 오픈API
+    일별 매매정보를 받아 prices.amt 의 **빈 칸만** 채운다. 다른 컬럼·scans·recos 는 건드리지
+    않는다. 다시 돌려도 안전하다(채워진 칸은 그대로 둔다).
+
+    종료 코드: 0 전 날짜 처리 · 2 일부 날짜 실패(받지 못한 날은 빈 채로) ·
+               4 KRX_API_KEY 없음 · 64 시작일 없음/형식 오류
+    """
+    import sqlite3
+    from contextlib import closing
+    from stocknews import amt_fill
+    start = str(getattr(args, "amt_start", None) or "")[:10]
+    if len(start) != 10:
+        log.error("--amt-start YYYY-MM-DD 가 필요합니다")
+        SUMMARY["reason"] = "no_start"
+        return EXIT_USAGE
+    end = str(getattr(args, "amt_end", None) or store.last_price_date() or "")[:10]
+    with closing(sqlite3.connect(store.path, timeout=30.0)) as con:
+        days = [r[0] for r in con.execute(
+            "SELECT DISTINCT d FROM prices WHERE d>=? AND d<=? ORDER BY d", (start, end))]
+    done, failed, filled = [], [], 0
+    for iso in days:
+        have, total = amt_fill.coverage(store, iso)
+        if total and have >= total:
+            done.append({"d": iso, "filled": 0, "already": have, "no_value": 0,
+                         "total": total, "skipped": "full"})
+            continue
+        rep: dict = {}
+        krx = krx_daily_prices(iso.replace("-", ""), report=rep)
+        if krx is None:
+            status = str(rep.get("status") or "").upper()
+            if status == "NOKEY":
+                SUMMARY.update({"reason": "no_api_key", "days": len(days)})
+                return EXIT_PRECOND
+            failed.append({"d": iso, "status": status.lower() or "error"})
+            log.warning("%s KRX 자료 없음(%s) — 빈 채로 둡니다", iso, status)
+            continue
+        r = amt_fill.fill_day(store, iso, krx)
+        filled += r["filled"]
+        done.append(r)
+    SUMMARY.update({"start": start, "end": end, "days": len(days), "filled": filled,
+                    "failed": failed, "by_day": done})
+    _say(f"거래대금 소급 채움 {start} ~ {end}: {len(days)}일 · 채움 {filled:,}행 · "
+         f"실패 {len(failed)}일")
+    return EXIT_PARTIAL if failed else EXIT_OK
+
+
+def _scan_health(store: Store, args, trade_date, pool: int, recos: int) -> None:
+    """[T] 스캔 점검(scan_health.check) — 해당하면 관리자 채팅에 한 줄. 종료 코드는 그대로.
+    점검이 실패해도 daily 는 정상으로 끝난다."""
+    if not trade_date:
+        return
+    try:
+        from stocknews import scan_health
+        rep = scan_health.check(store, str(trade_date), pool, recos)
+        SUMMARY["scan_health"] = rep
+        if rep["alerts"]:
+            msg = scan_health.message(rep["d"], rep["alerts"])
+            log.error("%s", msg)
+            _emit_admin(msg, args.dry_run)
+    except Exception as exc:  # noqa: BLE001 - 점검은 부가 기능이다
+        log.warning("스캔 점검 실패 (%s: %s)", type(exc).__name__, exc)
+        SUMMARY["scan_health"] = {"error": f"{type(exc).__name__}: {exc}"[:200]}
 
 
 def _emit_admin(text: str, dry: bool) -> bool | None:
@@ -955,9 +1035,12 @@ def mode_daily(store: Store, args) -> int:
     tickers = _scan_pool(store, args)
     if not tickers:
         log.error("스캔 대상이 없습니다. master/backfill 을 먼저 실행하십시오.")
+        if store.active_tickers():        # 마스터는 있는데 필터가 전부 떨어뜨렸다
+            _scan_health(store, args, trade_date, 0, 0)
         return EXIT_PRECOND
 
     res = run_daily(store, cfg=DEFAULT, top_n=args.top, tickers=tickers)
+    _scan_health(store, args, res["trade_date"], len(tickers), len(res["picks"]))
 
     # [B] 추천 필터 판정 기록 (플래그가 전부 OFF 면 아무것도 쓰지 않는다).
     # recos 를 읽기만 하고, 같은 날 재실행·--force 재스캔에도 결과가 같다.
@@ -1090,6 +1173,22 @@ def mode_weekly(store: Store, args) -> int:
                 ["━━ 신호 유형별 성적 (기록 전용 · 종이 추적) ━━", *sig_lines])
     except Exception as exc:  # noqa: BLE001 - 부가 표
         log.warning("신호 유형별 성적 실패 — 생략: %s", exc)
+    # [T] 추천이 기록되지 않은 거래일 — 이번 주와 지난주, 전월 회고가 붙는 날은 전월까지.
+    try:
+        from datetime import date as _date, timedelta as _td
+        from stocknews import paper_render as _pr2
+        td = str(rep.get("trade_date") or "")[:10]
+        if len(td) == 10:
+            t = _date.fromisoformat(td)
+            start = t - _td(days=t.weekday() + 7)
+            if mon and mon.get("month"):
+                start = min(start, _date.fromisoformat(str(mon["month"])[:7] + "-01"))
+            ol = _pr2.outage_line(start.isoformat(), td)
+            if ol:
+                text += "\n\n" + "\n".join(["━━ 추천 기록이 없는 거래일 ━━", ol])
+                SUMMARY["outage_line"] = ol
+    except Exception as exc:  # noqa: BLE001 - 부가 줄
+        log.warning("추천 없음 표시 실패 — 생략: %s", exc)
     v2_text = _weekly_v2(store, args)
     SUMMARY["weekly_sent"] = False
     path = save_weekly_report(text, v2_text, rep.get("trade_date"))
@@ -2983,6 +3082,7 @@ MODES = {
     "regime-backfill": mode_regime_backfill,
     "paper": mode_paper,
     "risk-backfill": mode_risk_backfill,
+    "amt-backfill": mode_amt_backfill,
     "rebalance": mode_rebalance,
     "indicators-backfill": mode_indicators_backfill,
 }
@@ -3142,6 +3242,8 @@ def main(argv=None) -> int:
                     help="runs: 조회 일수 (기본 14)")
     ap.add_argument("--runs-mode", help="runs: 특정 모드만 조회")
     # ── [E] 위험 정보 ──
+    ap.add_argument("--amt-start", help="amt-backfill: 시작일 YYYY-MM-DD (필수)")
+    ap.add_argument("--amt-end", help="amt-backfill: 끝일 YYYY-MM-DD (기본: 최신 시세일)")
     ap.add_argument("--risk-start", help="risk-backfill: 시작일 YYYY-MM-DD "
                                          "(기본: 시세 첫날)")
     ap.add_argument("--risk-end", help="risk-backfill: 끝일 YYYY-MM-DD "
