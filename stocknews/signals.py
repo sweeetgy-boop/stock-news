@@ -99,6 +99,12 @@ def finrank_on() -> bool:
     return bool(getattr(C, "FINANCE_RANK_LINE", False))
 
 
+def drop30_on() -> bool:
+    """−30%선(DROP30_LINE). any_on() 에는 넣지 않는다 — 합친 메시지가 있을 때 그 안의
+    【최종 추천】·【점수】 에 숫자를 덧붙일 뿐, 혼자서 메시지 모양을 바꾸지 않는다."""
+    return bool(getattr(C, "DROP30_LINE", False))
+
+
 def any_on() -> bool:
     return (pullback_on() or dispute_on() or halfdrop_on() or news_on()
             or chart_on() or dividend_on() or finrank_on())
@@ -854,9 +860,10 @@ def dispute_base_day(rcept_dt: str, cal: list[str]) -> str | None:
     return None
 
 
-def chart_pick_lines(ctx: dict, jobs: list, div_tag) -> list[str]:
-    """【최종 추천 · 차트 첨부】 — 종목마다 두 줄. jobs = 차트 앨범 대상(앨범 순서)."""
-    from . import drop30 as D30
+def chart_pick_lines(ctx: dict, jobs: list, div_tag, d30: dict | None = None) -> list[str]:
+    """【최종 추천 · 차트 첨부】 — 종목마다 두 줄. jobs = 차트 앨범 대상(앨범 순서).
+    d30 = {종목: " · −30%선 n원"} (DROP30_LINE · 없는 종목은 표시 생략)."""
+    d30 = d30 or {}
     from . import pricectx as PX
     from .renderer import stock_label
     lim = float(C.HALF_DROP_LIMIT)
@@ -865,11 +872,9 @@ def chart_pick_lines(ctx: dict, jobs: list, div_tag) -> list[str]:
         t = str(j.ticker)
         rec = ctx.get(t)
         warn = "⚠" if rec and _exceeds(rec.get("drop", float("nan")), lim) else ""
-        # −30%선 (DROP30_LINE). OFF·종가 없음·계산 실패면 빈 문자열 — 그 표시만 빠진다.
-        d30 = D30.price_or_none(rec["close"], t) if rec and "close" in rec and D30.on() else None
         out.append(f"{warn}{stock_label(j.name, t)}{div_tag(t)} "
                    f"{PX.won((rec or {}).get('close'))} · 오늘 {PX.pct((rec or {}).get('r1'))} · "
-                   f"{PX.high_text(rec)}" + (D30.msg_suffix(d30) if d30 is not None else ""))
+                   f"{PX.high_text(rec)}{d30.get(t, '')}")
         out.append(PX.ret_line(rec))
     return out
 
@@ -964,7 +969,23 @@ def reco_block(store, d: str, rows: list[dict], note: str | None = None,
 
     # 가격 맥락(최종 추천 · 분쟁 공시 · 첫 보도) — 한 번에 읽는다.
     need = pick_set | {str(x["ticker"]) for x in dis} | {str(r["ticker"]) for r in news_rows}
+    d30_need = (pick_set | {str(r["ticker"]) for r in rows}) if drop30_on() else set()
+    need |= d30_need
     ctx = safe("가격 맥락", lambda: PX.context(store, d, need), {}) if need else {}
+
+    # −30%선 (DROP30_LINE) — 기준일 종가가 있는 종목만. 한 종목 실패는 그 종목만 빠지고,
+    # 전체 실패(설정 오류·모듈 오류·전 종목 실패)는 표시만 통째로 빠지고 errors 에 남는다.
+    d30_pick: dict[str, str] = {}
+    d30_score: dict[str, str] = {}
+    if d30_need:
+        def _d30():
+            from . import drop30 as D30
+            pm = D30.price_map({t: ctx[t]["close"] for t in sorted(d30_need)
+                                if t in ctx and "close" in ctx[t]})
+            return ({t: D30.msg_suffix(p) for t, p in pm.items()},
+                    {t: D30.score_suffix(p) for t, p in pm.items()}, pm)
+        d30_pick, d30_score, d30_px = safe("−30%선", _d30, ({}, {}, {}))
+        info["drop30"] = {t: d30_px[t] for t in sorted(d30_px)}
 
     def tags(t: str) -> str:
         return (" 🔔분쟁 보도" if t in news_tag else "") + (" ⚠분쟁 공시" if t in filing_tag else "")
@@ -973,7 +994,7 @@ def reco_block(store, d: str, rows: list[dict], note: str | None = None,
     sections: list[list[str]] = []
     if chart_on():
         if jobs:
-            lines = safe("최종 추천", lambda: chart_pick_lines(ctx, jobs, div_tag), None)
+            lines = safe("최종 추천", lambda: chart_pick_lines(ctx, jobs, div_tag, d30_pick), None)
             if lines:
                 sections.append([f"【최종 추천 · 차트 첨부 {len(jobs)}】", *lines])
             else:
@@ -982,7 +1003,8 @@ def reco_block(store, d: str, rows: list[dict], note: str | None = None,
     items = []
     for r in rows:
         t = str(r["ticker"])
-        s = ("📈" if t in pick_set else "") + stock_label(r["name"], t) + div_tag(t)
+        s = (("📈" if t in pick_set else "") + stock_label(r["name"], t)
+             + d30_score.get(t, "") + div_tag(t))
         if t in halves:
             s += f" ⚠{_pct_drop(halves[t])}"
         if t in pmap:

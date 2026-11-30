@@ -1,11 +1,14 @@
 # -*- coding: utf-8 -*-
-"""2026-11-30: −30%선 (DROP30_LINE) — 차트 가로 점선 · 【최종 추천 · 차트 첨부】 첫 줄 끝.
-표시 전용 · 기본 OFF · 축을 늘리지 않음 · 한 종목 오류는 그 표시만 빠짐.
+"""2026-11-30: −30%선 (DROP30_LINE) — 차트 가로 점선 · 【최종 추천 · 차트 첨부】 첫 줄 끝 ·
+【점수】 이름 뒤. 표시 전용 · 기본 OFF · 축을 늘리지 않음 · 한 종목 오류는 그 표시만 빠짐 ·
+전체 실패는 표시만 빠지고 관리자에게 한 줄(일부러 넣은 오류로 확인).
 """
 from __future__ import annotations
 
 import dataclasses
 import logging
+import sys
+import types
 from datetime import datetime
 from fractions import Fraction
 
@@ -50,11 +53,12 @@ def run(check, near, tmp):
     def defaults():
         assert C.DROP30_LINE is False and C.DROP30_PCT == 0.30
         assert C.ENV_OVERRIDE_FLAGS["DROP30_LINE"] is bool and "DROP30_LINE" in KNOWN_KEYS
-        assert not D30.on() and not G.any_on()          # 혼자서는 추천 메시지 모양을 바꾸지 않는다
-        assert D30.price_or_none(72300) is None         # OFF → 계산조차 안 함
+        assert not D30.on() and not G.drop30_on() and not G.any_on()
+        assert CH._drop30_or_none(72300, "t") is None   # OFF → 계산조차 안 함
         r = C.apply_env_flags({"DROP30_LINE": "1"})
         try:
-            assert r["applied"] == {"DROP30_LINE": True} and D30.on()
+            assert r["applied"] == {"DROP30_LINE": True} and D30.on() and G.drop30_on()
+            assert not G.any_on()                       # 혼자서는 추천 메시지 모양을 바꾸지 않는다
         finally:
             C.DROP30_LINE = False
         assert C.KRX_TICK_TABLE[-1][0] is None
@@ -89,15 +93,34 @@ def run(check, near, tmp):
         assert D30.chart_label(50600) == "-30% 50,600원"
         assert D30.below_label(50600) == "-30% 50,600원 ↓"
         assert D30.msg_suffix(50600) == " · −30%선 50,600원"
+        assert D30.score_suffix(50600) == " −30%선 50,600"
         assert D30.legend_note() == "-30%선 = 현재가에서 30% 내린 가격(참고용)"
         snap = _keep()
         try:
             C.DROP30_LINE, C.DROP30_PCT = True, 0.25      # 비율은 설정값을 따른다
             assert D30.price(72300) == 54200 and D30.chart_label(54200) == "-25% 54,200원"
             assert D30.msg_suffix(54200) == " · −25%선 54,200원"
-            C.DROP30_PCT = 1.5                            # 잘못된 설정 → 표시만 빠진다
+            C.DROP30_PCT = 0.30
             logging.disable(logging.CRITICAL)
-            assert D30.price_or_none(72300, "t") is None
+            # 종목 단위 격리: 한 종목이 실패하면 그 종목만 빠진다
+            assert D30.price_map({"a": 72300, "b": float("nan"), "c": 100000}) \
+                == {"a": 50600, "c": 70000}
+            assert D30.price_map({}) == {}
+            for bad_all in ({"a": 0, "b": None}, ):         # 전 종목 실패 → 예외(전체 실패)
+                try:
+                    D30.price_map(bad_all)
+                except RuntimeError as exc:
+                    assert "전 종목 계산 실패 2종목" in str(exc)
+                else:
+                    raise AssertionError("전 종목 실패인데 예외가 없다")
+            C.DROP30_PCT = 1.5                            # 잘못된 설정 → 전체 실패
+            try:
+                D30.price_map({"a": 72300})
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("잘못된 비율을 받아들임")
+            assert CH._drop30_or_none(72300, "t") is None   # 차트 쪽은 표시만 빠진다
         finally:
             logging.disable(logging.NOTSET)
             _back(snap)
@@ -214,7 +237,7 @@ def run(check, near, tmp):
     def build_path():
         import inspect
         src = inspect.getsource(CH.build_charts)
-        assert "drop30=_drop30(res.price, job.ticker)" in src       # 기준일 종가로 계산
+        assert "drop30=_drop30_or_none(res.price, job.ticker)" in src   # 기준일 종가로 계산
         assert "drop30" not in inspect.getsource(CH.select_targets)  # 선정에 닿지 않는다
         assert "drop30" not in inspect.getsource(CH.brief_targets)
         assert "drop30" not in inspect.getsource(CH.chart_caption)   # 캡션(1,024자)은 그대로
@@ -265,12 +288,69 @@ def run(check, near, tmp):
             assert all(v is not None for t, v in got.items() if t != jobs[0].ticker)
             first = [o for o in outs if o.ticker == jobs[0].ticker][0]
             assert first.path.read_bytes() == off_bytes[first.ticker]
+            assert CH.drop30_report() == []               # 일부 실패는 알림이 아니다
+            # 전체 실패 ① 설정 오류 → 차트는 전부 선 없이(OFF 그림과 같게) 나오고 알림 한 줄
+            D30.price = saved_price
+            C.DROP30_PCT = 1.5
+            outs = CH.build_charts(st, jobs, d, root=tmp / "bc_all")
+            assert {o.ticker: o.path.read_bytes() for o in outs} == off_bytes
+            rep1 = CH.drop30_report()
+            assert len(rep1) == 1 and rep1[0].startswith("−30%선(차트): 전 종목 실패 2종목"), rep1
+            C.DROP30_PCT = 0.30
+            # 전체 실패 ② 모듈을 못 읽음 → 같다
+            mod = sys.modules.pop("stocknews.drop30")
+            import stocknews as _pkg
+            sys.modules["stocknews.drop30"] = None
+            had = _pkg.__dict__.pop("drop30", None)
+            try:
+                outs = CH.build_charts(st, jobs, d, root=tmp / "bc_imp")
+            finally:
+                sys.modules["stocknews.drop30"] = mod
+                if had is not None:
+                    _pkg.drop30 = had
+            assert {o.ticker: o.path.read_bytes() for o in outs} == off_bytes
+            assert len(CH.drop30_report()) == 1
+            # 전체 실패 ③ 그리기가 전 종목에서 실패 → 차트는 나오고 알림 한 줄
+            saved_draw = CH._draw_drop30
+            CH._draw_drop30 = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("일부러"))
+            try:
+                outs = CH.build_charts(st, jobs, d, root=tmp / "bc_draw")
+            finally:
+                CH._draw_drop30 = saved_draw
+            assert all(o.path is not None and o.error is None for o in outs)
+            assert len(CH.drop30_report()) == 1
+            # 정상으로 돌아오면 알림 없음 · OFF 면 집계 자체가 없다
+            CH.build_charts(st, jobs, d, root=tmp / "bc_ok")
+            assert CH.drop30_report() == []
+            # 알림은 앨범 경로(_send_charts)가 관리자 채팅으로 보낸다 — 앨범은 그대로 진행
+            import run_screen as RS
+            admin = []
+            o_admin, o_say, o_prune, o_path = (RS._emit_admin, RS._say, CH.prune_chart_dirs,
+                                               CH.chart_path)
+            RS._emit_admin = lambda text, dry: (admin.append(text), True)[1]
+            RS._say = lambda *a, **k: None
+            CH.prune_chart_dirs = lambda *a, **k: []          # 실제 data/charts 를 건드리지 않는다
+            CH.chart_path = lambda td, rank, t, cfg=C.DEFAULT, root=None, prefix="": o_path(
+                td, rank, t, cfg, tmp / "bc_send", prefix)
+            C.DROP30_PCT = 1.5
+            try:
+                RS.SUMMARY.clear()
+                RS._send_charts(st, types.SimpleNamespace(dry_run=True), d,
+                                rows=CH.brief_rows(NEW), key="new_charts", prefix="Z")
+                summ = dict(RS.SUMMARY)
+            finally:
+                RS._emit_admin, RS._say, CH.prune_chart_dirs, CH.chart_path = (
+                    o_admin, o_say, o_prune, o_path)
+                RS.SUMMARY.clear()
+            assert summ["new_charts"]["made"] == 2 and not summ["new_charts"]["failed"], summ
+            assert len(admin) == 1 and admin[0].startswith("⚠ 신호 기능 오류 (차트 앨범)"), admin
+            assert "스캔·추천 기록·발송은 정상" in admin[0] and "−30%선(차트): 전 종목 실패" in admin[0]
         finally:
             D30.price = saved_price
             CH.render_chart = saved
             logging.disable(logging.NOTSET)
             _back(snap)
-    check(S, "앨범 경로: 기준일 종가로 계산해 넘김 · OFF 면 None · 캡션·선정 불변 · 한 종목 오류 격리",
+    check(S, "앨범 경로: 종가로 계산 · OFF 면 None · 캡션·선정 불변 · 한 종목 격리 · 전체 실패는 알림 한 줄",
           build_path)
 
     def message():
@@ -281,46 +361,147 @@ def run(check, near, tmp):
             C.CHART_PICKS_LINE = True
             C.DROP30_LINE = False
             off, ioff = R.reco_line_block(st, d, chart_rows=NEW)
-            assert not any("30%선" in x for x in off)
+            assert not any("30%선" in x for x in off) and "drop30" not in ioff["signals"]
             C.DROP30_LINE = True
             on, ion = R.reco_line_block(st, d, chart_rows=NEW)
             assert "errors" not in ion["signals"], ion["signals"]
             assert ion["signals"]["chart_picks"] == ioff["signals"]["chart_picks"]
-            c3, c1 = P._close(2, P.D0), P._close(0, P.D0)
-            ctx = PX.context(st, d, ["830003", "830001"])
-            assert on[2] == off[2] + f" · −30%선 {_expect(ctx['830003']['close']):,}원", on[2]
-            assert on[4] == off[4] + f" · −30%선 {_expect(ctx['830001']['close']):,}원", on[4]
-            near(ctx["830003"]["close"], c3, 1e-6)
-            near(ctx["830001"]["close"], c1, 1e-6)
+            recos = ("830001", "830003", "830004", "830005")
+            ctx = PX.context(st, d, recos)
+            px = {t: _expect(ctx[t]["close"]) for t in recos}
+            assert ion["signals"]["drop30"] == px
+            for j, t in ((2, "830003"), (0, "830001")):
+                near(ctx[t]["close"], P._close(j, P.D0), 1e-6)
+            # 【최종 추천】 첫 줄 끝
+            assert on[2] == off[2] + f" · −30%선 {px['830003']:,}원", on[2]
+            assert on[4] == off[4] + f" · −30%선 {px['830001']:,}원", on[4]
             assert on[2].startswith("⚠" + stock_label("마바건설", "830003"))
-            # 그 두 줄 말고는 전부 그대로 (둘째 줄 · 【점수】 · 맨 아래 줄 · 줄 수)
+            # 【점수】 이름 바로 뒤 (원 없음)
+            assert on[6] == "【점수 4】"
+            assert on[7] == " · ".join(("📈" if t in ("830001", "830003") else "")
+                                        + stock_label(P.NAMES[t], t) + f" −30%선 {px[t]:,}"
+                                        for t in recos), on[7]
+            # 그 세 줄 말고는 전부 그대로 (둘째 줄 · 제목 · 맨 아래 줄 · 줄 수)
             assert len(on) == len(off)
-            assert [x for i, x in enumerate(on) if i not in (2, 4)] \
-                == [x for i, x in enumerate(off) if i not in (2, 4)]
+            assert [x for i, x in enumerate(on) if i not in (2, 4, 7)] \
+                == [x for i, x in enumerate(off) if i not in (2, 4, 7)]
             assert len(ion["signals"]["messages"]) == 1
-            assert len(ion["signals"]["messages"][0]) - len(ioff["signals"]["messages"][0]) \
-                == len(on[2]) - len(off[2]) + len(on[4]) - len(off[4])
-            # 다른 구역(【점수】 등)에는 붙지 않는다
-            assert sum("30%선" in x for x in on) == 2
-            # DROP30_LINE 만 켜고 CHART_PICKS_LINE 이 꺼져 있으면 메시지는 예전 세 줄 그대로
+            assert "매수" not in "\n".join(on) and "매도" not in "\n".join(on)
+
+            # 다른 구역(눌림목 · 고배당 · 재무 순위 · 경영권 분쟁)은 그대로
+            from stocknews import finrank as FR
+            keep_fr = FR.PATH
+            try:
+                for f in P.FLAGS[:-1]:
+                    setattr(C, f, True)
+                C.DISPUTE_NEWS_INSTANT = False
+                FR.PATH = tmp / "fr_none.json"
+                C.DROP30_LINE = False
+                a0, _ = R.reco_line_block(st, d, chart_rows=NEW)
+                C.DROP30_LINE = True
+                a1, _ = R.reco_line_block(st, d, chart_rows=NEW)
+            finally:
+                FR.PATH = keep_fr
+                for f in P.FLAGS[:-1]:
+                    setattr(C, f, snap[f])
+                C.CHART_PICKS_LINE, C.DROP30_LINE = True, True
+            diff = [i for i, (x, y) in enumerate(zip(a0, a1)) if x != y]
+            assert len(a0) == len(a1) and len(diff) == 3, diff
+            k = a1.index("【점수 4】")
+            assert diff == [2, 4, k + 1]
+
+            # 4,096자를 넘으면 기존 규칙대로 구역 단위로 나눈다 (공용 pack_messages 그대로)
+            import inspect
+            assert 'info["messages"] = pack_messages(chunks)' in inspect.getsource(G.reco_block)
+            assert all(len(m) <= G.MSG_LIMIT for m in ion["signals"]["messages"])
+
+            # 종가가 없는 종목(기준일 봉 없음 · 거래정지 등)은 표시 생략 — 오류가 아니다
+            import sqlite3
+            from contextlib import closing
+            with closing(sqlite3.connect(st.path)) as con:
+                row = con.execute("SELECT * FROM prices WHERE ticker='830004' AND d=?", (d,)).fetchone()
+                con.execute("DELETE FROM prices WHERE ticker='830004' AND d=?", (d,))
+                con.commit()
+            try:
+                h, ih = R.reco_line_block(st, d, chart_rows=NEW)
+            finally:
+                with closing(sqlite3.connect(st.path)) as con:
+                    con.execute(f"INSERT INTO prices VALUES({','.join('?' * len(row))})", row)
+                    con.commit()
+            assert "errors" not in ih["signals"] and "830004" not in ih["signals"]["drop30"]
+            assert stock_label(P.NAMES["830004"], "830004") + " · " in h[7]
+            assert h[7].count("30%선") == 3 and h[2] == on[2]
+
+            # DROP30_LINE 만 켜고 다른 신호 플래그가 전부 꺼져 있으면 메시지는 예전 세 줄 그대로
             C.CHART_PICKS_LINE = False
             plain, pinfo = R.reco_line_block(st, d, chart_rows=NEW)
             assert len(plain) == 3 and "signals" not in pinfo and "30%" not in "\n".join(plain)
             C.CHART_PICKS_LINE = True
 
-            # 한 종목 계산 실패 → 그 종목 줄만 표시 없이, 나머지·메시지는 정상
+            # 한 종목 계산 실패 → 그 종목의 표시만 빠지고(두 구역 모두) 나머지·메시지는 정상
             def boom(close, r=None):
                 if abs(float(close) - ctx["830003"]["close"]) < 1e-9:
                     raise RuntimeError("일부러")
                 return saved_price(close, r)
             D30.price = boom
             err, ierr = R.reco_line_block(st, d, chart_rows=NEW)
+            D30.price = saved_price
             assert err[2] == off[2] and err[4] == on[4]
-            assert [x for i, x in enumerate(err) if i != 2] == [x for i, x in enumerate(on) if i != 2]
+            assert err[7] == on[7].replace(f" −30%선 {px['830003']:,}", "")
+            assert [x for i, x in enumerate(err) if i not in (2, 7)] \
+                == [x for i, x in enumerate(on) if i not in (2, 7)]
             assert ierr["signals"]["chart_picks"] == ["830003", "830001"]
-            assert "errors" not in ierr["signals"]        # 구역은 살아 있다
+            assert "errors" not in ierr["signals"]        # 한 종목 실패는 알림이 아니다
+            assert "830003" not in ierr["signals"]["drop30"]
+
+            # 표시 기능 전체 실패(설정 오류 · 전 종목 실패 · 모듈 오류) → 메시지는 OFF 와 같고
+            # errors 에 한 줄
+            def all_boom(close, r=None):
+                raise RuntimeError("일부러 넣은 오류")
+            for how in ("config", "all", "module"):
+                if how == "config":
+                    C.DROP30_PCT = 1.5
+                elif how == "all":
+                    D30.price = all_boom
+                else:
+                    keep_pm, D30.price_map = D30.price_map, all_boom
+                try:
+                    x, ix = R.reco_line_block(st, d, chart_rows=NEW)
+                finally:
+                    C.DROP30_PCT = 0.30
+                    D30.price = saved_price
+                    if how == "module":
+                        D30.price_map = keep_pm
+                assert x == off, (how, x)
+                es = ix["signals"]["errors"]
+                assert len(es) == 1 and es[0].startswith("−30%선: "), (how, es)
+                assert ix["signals"]["drop30"] == {}
+
+            # 발송 경로: 전체 실패여도 메시지는 나가고 관리자에게 한 줄
+            import run_screen as RS
+            sent, admin = [], []
+            o_emit, o_admin, o_mode = RS._emit, RS._emit_admin, C.DAILY_RECO_LINE
+            RS._emit = lambda text, dry: (sent.append(text), True)[1]
+            RS._emit_admin = lambda text, dry: (admin.append(text), True)[1]
+            try:
+                C.DAILY_RECO_LINE = "separate"
+                C.DROP30_PCT = 1.5
+                RS.SUMMARY.clear()
+                RS._daily_reco_line(st, types.SimpleNamespace(dry_run=False), d,
+                                    {"new_rows": NEW})
+                summ = dict(RS.SUMMARY)
+            finally:
+                RS._emit, RS._emit_admin, C.DAILY_RECO_LINE = o_emit, o_admin, o_mode
+                C.DROP30_PCT = 0.30
+                RS.SUMMARY.clear()
+            assert sent == ["\n".join(off)], sent
+            assert len(admin) == 1 and admin[0].startswith("⚠ 신호 기능 오류 (기록된 추천 메시지)")
+            assert "스캔·추천 기록·발송은 정상" in admin[0] and "−30%선: ValueError" in admin[0]
+            assert summ["reco_line"]["sent"] is True
+            assert summ["signal_errors"][0]["where"] == "기록된 추천 메시지"
         finally:
             D30.price = saved_price
             logging.disable(logging.NOTSET)
             _back(snap)
-    check(S, "메시지: 【최종 추천】 첫 줄 끝 ' · −30%선 n원' · 다른 줄 불변 · 한 종목 오류 격리", message)
+    check(S, "메시지: 【최종 추천】 첫 줄 끝 · 【점수】 이름 뒤 · 다른 구역 불변 · 종가 없으면 생략 · "
+             "한 종목 격리 · 전체 실패는 OFF 와 같고 관리자 한 줄", message)

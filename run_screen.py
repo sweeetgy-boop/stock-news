@@ -713,6 +713,11 @@ def _send_charts(store: Store, args, trade_date: str, picks=None,
         ch.prune_chart_dirs(DEFAULT)
         outs = ch.build_charts(store, targets, trade_date, DEFAULT,
                                prefix=prefix)
+        # [S] −30%선이 전 종목 실패했으면 관리자에게 한 줄 (차트는 선 없이 그대로 나간다).
+        try:
+            _signal_alert("차트 앨범", ch.drop30_report(), args.dry_run)
+        except Exception as exc:  # noqa: BLE001 - 알림이 앨범을 막지 않는다
+            log.warning("−30%%선 알림 실패 (%s)", type(exc).__name__)
         items = ch.album_items(outs, DEFAULT, header=header)
         # 실제 요청과 같은 함수로 구성한다. dry-run 에서 본 것이 나가는 것이다.
         media, _names = album_payload(

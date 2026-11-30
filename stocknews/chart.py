@@ -45,7 +45,8 @@ __all__ = ["GRADE_RANK", "grade_at_least", "ChartJob", "ChartOut",
            "korean_font", "render_chart", "chart_caption", "chart_path",
            "prune_chart_dirs", "build_charts", "line_levels", "album_items",
            "obv_line", "obv_display", "obv_panel_note", "draw_obv_panel",
-           "OBV_EXCLUDED_NOTE", "watchlist_jobs", "watchlist_header"]
+           "OBV_EXCLUDED_NOTE", "watchlist_jobs", "watchlist_header",
+           "drop30_report"]
 
 # 등급 순서. 작을수록 높다. NONE 은 차트 대상이 아니므로 없다.
 GRADE_RANK = {"S+": 0, "S": 1, "A": 2, "B": 3}
@@ -552,6 +553,7 @@ def render_chart(res: ScreenResult, ohlcv: pd.DataFrame, path,
             except Exception as exc:  # noqa: BLE001 - 선 하나 때문에 차트를 잃지 않는다
                 log.warning("−30%%선 그리기 실패 %s — 그 표시만 뺍니다 (%s: %s)",
                             res.ticker, type(exc).__name__, exc)
+                _D30["failed"].append(f"{res.ticker}: {type(exc).__name__}: {exc}"[:120])
                 d30 = None
 
         ax.set_xlim(-1, n + cone_n + gutter)
@@ -839,6 +841,35 @@ def prune_chart_dirs(cfg: Config = DEFAULT, root=None,
     return removed
 
 
+# [S] −30%선 집계 — 직전 build_charts 한 번. 전 종목이 실패했을 때만 알림이 된다.
+_D30: dict = {"asked": 0, "failed": []}
+
+
+def _drop30_or_none(price, ticker: str) -> int | None:
+    """[S] 차트 −30%선 값. DROP30_LINE OFF·계산 실패면 None (그 종목의 표시만 빠진다).
+    모듈을 못 읽는 경우까지 여기서 삼킨다 — 표시 기능이 통째로 죽어도 차트는 나온다."""
+    from . import config as _C
+    if not getattr(_C, "DROP30_LINE", False):
+        return None
+    _D30["asked"] += 1
+    try:
+        from . import drop30 as D30
+        return D30.price(price)
+    except Exception as exc:  # noqa: BLE001 - 선 하나 때문에 차트를 잃지 않는다
+        _D30["failed"].append(f"{ticker}: {type(exc).__name__}: {exc}"[:120])
+        log.warning("−30%%선 계산 실패 %s — 선 없이 그립니다 (%s: %s)", ticker,
+                    type(exc).__name__, exc)
+        return None
+
+
+def drop30_report() -> list[str]:
+    """직전 build_charts 에서 −30%선이 **전 종목** 실패했으면 관리자 알림용 한 줄, 아니면 []."""
+    n, bad = int(_D30["asked"]), list(_D30["failed"])
+    if n and len(bad) >= n:
+        return [f"−30%선(차트): 전 종목 실패 {len(bad)}종목 · {bad[0]}"[:160]]
+    return []
+
+
 def _high52_or_none(store, ticker: str, trade_date: str) -> float | None:
     """[H] 차트 52주 고가선 값. INDICATOR_LOG OFF·계산 불가·실패면 None."""
     try:
@@ -857,6 +888,7 @@ def build_charts(store, jobs: list[ChartJob], trade_date: str,
 
     out: list[ChartOut] = []
     ctx = None
+    _D30["asked"], _D30["failed"] = 0, []
     for job in jobs:
         try:
             if ctx is None:
@@ -871,14 +903,13 @@ def build_charts(store, jobs: list[ChartJob], trade_date: str,
             from .risk import chart_risk
             risk = chart_risk(store, trade_date, job.ticker, res.price, cfg)
             # [S] DROP30_LINE OFF·계산 실패면 None → 지금과 같은 그림
-            from .drop30 import price_or_none as _drop30
             path = render_chart(res, ohlcv,
                                 chart_path(trade_date, job.rank, job.ticker, cfg,
                                            root, prefix),
                                 cfg, trade_date=trade_date, risk=risk,
                                 high52=_high52_or_none(store, job.ticker,
                                                        trade_date),
-                                drop30=_drop30(res.price, job.ticker))
+                                drop30=_drop30_or_none(res.price, job.ticker))
             cap = chart_caption(res, rank=job.rank,
                                 flags=ctx["flags"].get(job.ticker),
                                 exclusion=exclusion_of(job.ticker, ohlcv, ctx),
